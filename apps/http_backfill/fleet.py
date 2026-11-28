@@ -487,7 +487,7 @@ class FleetManager:
             # made a healthy but distant node look like it timed out.
             wait = (120 if path.startswith("api/mihomo/")
                     else 30 if path.startswith("api/federation/")
-                    else 15 if path == "api/status"
+                    else 10 if path == "api/status"
                     # Writes recompute the job state before answering; on a multi-gigabyte node
                     # that takes seconds and used to surface as "node timeout" in the console.
                     else 25 if method != "GET" or path.startswith("api/clean/") else None)
