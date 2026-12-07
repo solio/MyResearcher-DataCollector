@@ -273,6 +273,20 @@ struct Index {
     this.screen = 'diagnostics';
   }
 
+  private readBoot(): Credentials | undefined {
+    try {
+      const raw = getContext().resourceManager.getRawFileContentSync('boot.json');
+      const text = new util.TextDecoder().decodeToString(raw);
+      const boot = JSON.parse(text) as Credentials;
+      if (boot && typeof boot.hub === 'string' && typeof boot.token === 'string'
+          && boot.hub.length > 0 && boot.token.length > 0) {
+        return { hub: boot.hub, token: boot.token, deviceId: this.credentials.deviceId,
+          push: false, pendingClaim: this.credentials.pendingClaim } as Credentials;
+      }
+    } catch (_) { /* 没有内置配置就照常显示登录页 */ }
+    return undefined;
+  }
+
   private readClaim(): DirectClaim | undefined {
     if (!this.credentials.pendingClaim) { return undefined; }
     try { return JSON.parse(this.credentials.pendingClaim) as DirectClaim; } catch (_) { return undefined; }
@@ -283,6 +297,16 @@ struct Index {
       this.credentials = await this.vault.load(this.context());
       this.hub = this.credentials.hub;
       this.token = this.credentials.token;
+      // 首次启动没登录过时，用内置的 boot.json 自动登录，省得在手机上手输域名和令牌。
+      if (!this.hub || !this.token) {
+        const boot = this.readBoot();
+        if (boot) {
+          this.hub = boot.hub;
+          this.token = boot.token;
+          await this.save();
+          if (this.screen === 'home') { return; }
+        }
+      }
       if (this.hub && this.token) {
         this.api = new Api(this.credentials);
         runtime.api = this.api;
@@ -1028,6 +1052,23 @@ struct Index {
     this.message = message;
   }
 
+  // 后台核对探测结果：成功则继续采集并结算，失败只记录原因，不打断操作者。
+  private async watchProbe(descriptor: VerificationDescriptor, target: DirectTarget, beforeId: number): Promise<void> {
+    try {
+      const outcome = await this.waitProbeResult(descriptor.worker_command, target, beforeId);
+      if (outcome !== 'real_data' && outcome !== 'detail_unavailable') {
+        this.claimFailure = '探测未通过，任务保持暂停';
+        return;
+      }
+      await runAction<ResumeValue>(runtime.sshId, descriptor.worker_command,
+        JSON.stringify({ action: 'resume', target: target }));
+      await this.settleClaim('验证通过，已继续 ' + target.stock);
+      await this.refresh();
+    } catch (err) {
+      this.claimFailure = (err as Error).message;
+    }
+  }
+
   private async finish(): Promise<void> {
     if (!this.api || !runtime.incident || !this.verifiedExit || this.busy || !this.descriptor || !runtime.target) { return; }
     const descriptor = this.descriptor;
@@ -1056,13 +1097,14 @@ struct Index {
       await this.vault.claim(JSON.stringify(claim));
       this.claimCanResume = true;
       this.probeWaitAborted = false;
-      const outcome = await this.waitProbeResult(descriptor.worker_command, target, queued.before_request_id);
-      if (outcome !== 'real_data' && outcome !== 'detail_unavailable') {
-        throw new Error('探测未通过，任务保持暂停');
-      }
-      await runAction<ResumeValue>(runtime.sshId, descriptor.worker_command,
-        JSON.stringify({ action: 'resume', target: target }));
-      await this.settleClaim('验证通过，已继续 ' + target.stock);
+      // 探测已经入队，结果交给后台核对：界面立即交还，切屏或息屏不会把这次等待弄丢。
+      // claim 已落盘，回到前台后仍可走“继续核对探测结果”。
+      this.leaveBusy();
+      this.claimCanResume = true;
+      this.claimFailure = '';
+      this.screen = 'result';
+      this.message = '探测已排队，稍后自动核对结果';
+      void this.watchProbe(descriptor, target, queued.before_request_id);
       await this.refresh();
     } catch (err) {
       if (runtime.dispatching) {
