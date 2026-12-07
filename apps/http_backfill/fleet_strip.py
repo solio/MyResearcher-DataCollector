@@ -183,16 +183,19 @@ def cmd_detach(args):
     # The operator exports with the console's download button, so the archive usually lives on
     # their machine, not on this disk. A recorded export is verified when present; otherwise the
     # gate is an explicit confirmation, never a silent assumption.
-    record_path = Path(args.export) if args.export else _latest_export(root)
-    record = None
-    if record_path and Path(record_path).is_file():
-        record = json.loads(Path(record_path).read_text())
-        if not check("导出本身校验通过", record.get("ok") is True):
-            return False
-    elif not getattr(args, "confirmed", False):
-        return check("已确认导出过", False, "先用下载按钮导出，再勾选确认；或用 export 生成记录")
-    else:
-        check("已确认导出过", True, "操作员确认")
+    # 必须是真实导出记录，不接受"我确认过了"这种口头保证：
+    # 没有记录就搬走台账，操作者手里其实没有数据。
+    record_path = Path(args.export) if getattr(args, "export", None) else _latest_export(root)
+    if not record_path or not Path(record_path).is_file():
+        return check("已导出过", False, "没有找到导出记录：先用「导出合并帖子」导出，再剥离")
+    record = json.loads(Path(record_path).read_text())
+    if not check("导出本身校验通过", record.get("ok") is True):
+        return False
+    with open_ro(ledger) as db:
+        now_counts = counts(db)
+    if not check("导出之后没有新数据", record.get("ledger_counts") == now_counts,
+                 f'导出时 {record.get("ledger_counts")}，现在 {now_counts}；请重新导出'):
+        return False
 
     with open_ro(ledger) as db:
         ok = check("汇总台账契约", db.execute("SELECT value FROM merge_meta WHERE key='storage'").fetchone()[0] == MARK)

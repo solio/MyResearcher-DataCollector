@@ -58,3 +58,9 @@ credentials*.json
 /runs/guba-http-research-20260930/workload/detail-failures.json
 /runs/guba-http-research-20260930/backfill/*.py
 /runs/guba-http-research-20260930/backfill/*.jsonl
+
+# 本地调试产物与凭据，不入库
+.tmp-*
+reports/
+.trae-html-share-packages/
+apps/waygate/harmony/entry/src/main/resources/rawfile/boot.json
