@@ -385,6 +385,11 @@ class Engine(StockRuntimeMixin, LifecycleMixin, WindowSeekMixin):
             self._lock_file.close()
             raise RuntimeError("该实验目录已有运行中的 worker，不能启动第二个进程") from exc
         self._mutex = threading.RLock()
+        # 2026-11-28: status ran under the engine mutex and did the per-stock aggregates there.
+        # A busy tick (publish summary every 0.5 s) therefore starved it, and the hub saw
+        # a healthy node as 15 s "offline". Status is a read: give it its own connection.
+        self._read_lock = threading.RLock()
+        self._read_db = None
         # Set by the HTTP layer: tells it the state may have changed so its snapshot is rebuilt
         # before the next poll instead of waiting out the TTL.
         self.on_change = None
@@ -2841,21 +2846,33 @@ class Engine(StockRuntimeMixin, LifecycleMixin, WindowSeekMixin):
         self._end_segment("completed")
         self._event("completed", self._get("reason"))
 
+    def _read_connection(self):
+        """只读连接：status 用，不碰引擎锁，也不碰写连接。"""
+        if self._read_db is None:
+            self._read_db = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True,
+                                            check_same_thread=False)
+            self._read_db.row_factory = sqlite3.Row
+            self._read_db.execute("PRAGMA busy_timeout=5000")
+        return self._read_db
+
     def status(self):
-        with self._mutex:
+        # Reads only: a dedicated read-only connection keeps the engine lock (and the
+        # write path) out of the status snapshot. WAL gives us a consistent view.
+        with self._read_lock:
+            db = self._read_connection()
             job_id, config = self._get("job_id"), self._config()
             stocks = config["stocks"] if config else []
             stock_args = ",".join("?" for _ in stocks) or "NULL"
             start_epoch, end_epoch = self._window_epochs(config)
             pub_epoch = self._publication_epoch_sql()
-            job = self.db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
-            counts = self.db.execute("SELECT COUNT(*) AS attempts,SUM(network_attempted=1) AS source_attempts,"
+            job = db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+            counts = db.execute("SELECT COUNT(*) AS attempts,SUM(network_attempted=1) AS source_attempts,"
                                      "SUM(outcome='real_data' AND kind='list' AND (purpose='forward' OR (purpose='seek' AND json_extract(analysis,'$.list_observation.head_reused_as_forward')=1))) AS list_pages,"
                                      "SUM(kind='list' AND purpose='seek') AS seek_requests,"
                                      "SUM(kind='list' AND purpose='recovery') AS calibration_requests,"
                                      "SUM(outcome='real_data' AND kind='list' AND purpose='recovery') AS calibration_pages,"
                                      "SUM(outcome NOT IN ('real_data','redirect','detail_unavailable','detail_out_of_scope','reserved')) AS failures FROM requests WHERE job=?", (job_id,)).fetchone()
-            post_counts = self.db.execute("SELECT COUNT(*) AS unique_posts,SUM(status='complete' AND typeof(content)='text') AS body_complete,"
+            post_counts = db.execute("SELECT COUNT(*) AS unique_posts,SUM(status='complete' AND typeof(content)='text') AS body_complete,"
                                          "SUM(status='pending') AS pending,SUM(status='removed') AS removed,SUM(status='complete' AND typeof(content)!='text') AS missing_body,"
                                          "SUM(status='list_only') AS list_only,SUM(status='out_of_scope') AS skipped,SUM(status IN ('pending','complete','removed')) AS detail_required,"
                                          "SUM(json_extract(item,'$.source_metadata.list_title_length')>=40) AS detail_policy_required,"
@@ -2863,17 +2880,17 @@ class Engine(StockRuntimeMixin, LifecycleMixin, WindowSeekMixin):
                                          f"FROM http_posts p WHERE post_id IN (SELECT post_id FROM associations WHERE job=? AND eligible=1 AND stock IN ({stock_args})) "
                                          f"AND {pub_epoch} BETWEEN ? AND ?", (job_id, *stocks, start_epoch, end_epoch)).fetchone()
             aggregate = {k: counts[k] or 0 for k in counts.keys()} | {k: post_counts[k] or 0 for k in post_counts.keys()}
-            flagged_posts = self.db.execute(f"SELECT COUNT(DISTINCT post_id) FROM associations WHERE job=? AND eligible=1 AND stock IN ({stock_args})",
+            flagged_posts = db.execute(f"SELECT COUNT(DISTINCT post_id) FROM associations WHERE job=? AND eligible=1 AND stock IN ({stock_args})",
                                            (job_id, *stocks)).fetchone()[0]
             aggregate["excluded_posts"] = max(0, flagged_posts - aggregate["unique_posts"])
-            aggregate["total_attempts"] = self.db.execute("SELECT COUNT(*) FROM requests").fetchone()[0]
-            aggregate["total_source_attempts"] = self.db.execute("SELECT COALESCE(SUM(network_attempted=1),0) FROM requests").fetchone()[0]
+            aggregate["total_attempts"] = db.execute("SELECT COUNT(*) FROM requests").fetchone()[0]
+            aggregate["total_source_attempts"] = db.execute("SELECT COALESCE(SUM(network_attempted=1),0) FROM requests").fetchone()[0]
             coverage = []
-            for row in self.db.execute(f"SELECT * FROM coverage WHERE job=? AND stock IN ({stock_args}) ORDER BY stock", (job_id, *stocks)).fetchall():
+            for row in db.execute(f"SELECT * FROM coverage WHERE job=? AND stock IN ({stock_args}) ORDER BY stock", (job_id, *stocks)).fetchall():
                 c = dict(row)
                 c["gaps"] = json.loads(c["gaps"])
                 c["list_complete"], c["date_boundary_reached"] = bool(c["list_complete"]), bool(c.pop("boundary"))
-                n = self.db.execute("SELECT SUM(p.status IN ('pending','complete','removed')) AS required,COUNT(*) AS observed,"
+                n = db.execute("SELECT SUM(p.status IN ('pending','complete','removed')) AS required,COUNT(*) AS observed,"
                                     "SUM(p.status='list_only') AS list_only,SUM(p.status='out_of_scope') AS skipped,SUM(json_extract(p.item,'$.source_metadata.list_title_length')>=40) AS policy_required,"
                                     "SUM(p.status='complete' AND typeof(p.content)='text') AS complete,SUM(p.status='pending') AS pending,SUM(p.status='removed') AS removed,SUM(p.status='complete' AND typeof(p.content)!='text') AS missing_body,"
                                     f"MIN({pub_epoch}) AS earliest_epoch,MAX({pub_epoch}) AS latest_epoch "
@@ -2883,10 +2900,10 @@ class Engine(StockRuntimeMixin, LifecycleMixin, WindowSeekMixin):
                 c["requested_window"] = {"from_date": config["from_date"], "to_date": config["to_date"]} if config else None
                 c["post_time_range"] = {"earliest": self._source_epoch_time(n["earliest_epoch"]), "latest": self._source_epoch_time(n["latest_epoch"])}
                 c["forward_time_range"] = {"earliest": c["earliest"], "latest": c["latest"]}
-                nav = self.db.execute("SELECT MIN(earliest) AS earliest,MAX(latest) AS latest FROM page_observations WHERE job=? AND stock=?",
+                nav = db.execute("SELECT MIN(earliest) AS earliest,MAX(latest) AS latest FROM page_observations WHERE job=? AND stock=?",
                                       (job_id, c["stock"])).fetchone()
                 c["navigation_time_range"] = {"earliest": nav["earliest"], "latest": nav["latest"]}
-                flagged = self.db.execute("SELECT COUNT(*) FROM associations WHERE job=? AND stock=? AND eligible=1", (job_id, c["stock"])).fetchone()[0]
+                flagged = db.execute("SELECT COUNT(*) FROM associations WHERE job=? AND stock=? AND eligible=1", (job_id, c["stock"])).fetchone()[0]
                 c["excluded_posts"] = max(0, flagged - c["details"]["observed"])
                 c["details_complete"] = c["details"]["pending"] == 0 and c["details"]["removed"] == 0 and c["details"]["missing_body"] == 0
                 c["proof_level"] = "observed_pages_only"
@@ -2897,25 +2914,25 @@ class Engine(StockRuntimeMixin, LifecycleMixin, WindowSeekMixin):
                 seek = self._seek_state(job_id, c["stock"])
                 c["window_seek"] = {key: seek.get(key) for key in ("job", "stock", "phase", "target_time", "probes", "current_page", "start_page", "reason", "error", "completion_reason",
                                       "manual_direct", "manual_start_page", "manual_start_pending", "entry_verified", "upper_boundary_verified", "anchor_hint")} if seek else None
-                c["pagination_overlap"] = self.db.execute("SELECT COALESCE(SUM(overlap),0) FROM page_observations WHERE job=? AND stock=?", (job_id, c["stock"])).fetchone()[0]
+                c["pagination_overlap"] = db.execute("SELECT COALESCE(SUM(overlap),0) FROM page_observations WHERE job=? AND stock=?", (job_id, c["stock"])).fetchone()[0]
                 if c["details"]["removed"]:
                     c["gaps"].append({"kind": "details_unavailable", "count": c["details"]["removed"]})
                 if c["details"]["missing_body"]:
                     c["gaps"].append({"kind": "local_body_missing", "count": c["details"]["missing_body"]})
                 coverage.append(c)
             started = job["started"] if job else None
-            first = self.db.execute("SELECT MIN(started) FROM requests WHERE job=?", (job_id,)).fetchone()[0]
-            last = self.db.execute("SELECT MAX(finished) FROM requests WHERE job=?", (job_id,)).fetchone()[0]
-            segment = self.db.execute("SELECT * FROM run_segments WHERE id=?", (self._get("segment_id"),)).fetchone()
+            first = db.execute("SELECT MIN(started) FROM requests WHERE job=?", (job_id,)).fetchone()[0]
+            last = db.execute("SELECT MAX(finished) FROM requests WHERE job=?", (job_id,)).fetchone()[0]
+            segment = db.execute("SELECT * FROM run_segments WHERE id=?", (self._get("segment_id"),)).fetchone()
             continuous = max(0, (segment["ended"] if segment["ended"] is not None else self.clock()) - segment["started"]) if segment else 0
             effective_to = self._get("effective_to_epoch")
-            lifecycle = self.db.execute("SELECT revision,archived FROM job_lifecycle WHERE job=?", (job_id,)).fetchone()
+            lifecycle = db.execute("SELECT revision,archived FROM job_lifecycle WHERE job=?", (job_id,)).fetchone()
             current_json = self._target_json(self._target())
             # 卡片显示“已采到哪一段”：下界取前进页（最深处）的最早日期，上界取该股已采到的最新
             # 日期。两者都来自库里的记录，不是任务配置的计划范围。
             progress_json = None
             stock = (current_json or {}).get("stock") or ((config or {}).get("stocks") or [None])[0]
-            frontier = self.db.execute(
+            frontier = db.execute(
                 "SELECT payload FROM frontiers WHERE job=? AND stock=?", (job_id, stock)).fetchone()
             deepest = None
             if frontier:
@@ -2925,7 +2942,7 @@ class Engine(StockRuntimeMixin, LifecycleMixin, WindowSeekMixin):
                     deepest = None
             window = {}
             if deepest:
-                observed = self.db.execute(
+                observed = db.execute(
                     "SELECT earliest, latest FROM page_observations WHERE job=? AND stock=? AND page=? "
                     "ORDER BY request_id DESC LIMIT 1", (job_id, stock, deepest)).fetchone()
                 if observed and observed["earliest"]:
@@ -2981,10 +2998,10 @@ class Engine(StockRuntimeMixin, LifecycleMixin, WindowSeekMixin):
                 for runtime in result["stock_runtimes"] + result["detached_stock_runtimes"]:
                     if runtime["active_halt"] not in {"source_error", "schema_error"}:
                         continue
-                    task = self.db.execute("SELECT * FROM tasks WHERE id=? AND job=? AND stock=?",
+                    task = db.execute("SELECT * FROM tasks WHERE id=? AND job=? AND stock=?",
                                            (runtime["halted_task_id"] or runtime["halt_task_id"], runtime["job"], runtime["stock"])).fetchone()
                     saved = runtime["block_evidence"] or {}
-                    retained = self.db.execute("SELECT * FROM requests WHERE id=? AND job=? AND stock=?",
+                    retained = db.execute("SELECT * FROM requests WHERE id=? AND job=? AND stock=?",
                                                (saved.get("id"), runtime["job"], runtime["stock"])).fetchone()
                     if retained:
                         retained = dict(retained)
@@ -3303,6 +3320,12 @@ class Engine(StockRuntimeMixin, LifecycleMixin, WindowSeekMixin):
                 self.db.close()
             except sqlite3.Error:
                 pass
+            if self._read_db is not None:
+                try:
+                    self._read_db.close()
+                except sqlite3.Error:
+                    pass
+                self._read_db = None
             self.db = sqlite3.connect(self.db_path, check_same_thread=False)
             self.db.row_factory = sqlite3.Row
             self.db.execute("PRAGMA busy_timeout=10000")
@@ -3337,6 +3360,12 @@ class Engine(StockRuntimeMixin, LifecycleMixin, WindowSeekMixin):
                 self._end_segment("process_closed")
                 self._set("probe", False)
             self.db.close()
+            if self._read_db is not None:
+                try:
+                    self._read_db.close()
+                except sqlite3.Error:
+                    pass
+                self._read_db = None
             fcntl.flock(self._lock_file, fcntl.LOCK_UN)
             self._lock_file.close()
             self._closed = True
