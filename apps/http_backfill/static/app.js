@@ -37,6 +37,8 @@
   let retryNodeEpoch = null;
   let proxyState = null;
   let proxyDirty = false;
+  let lastProxyPrint = "";
+  let lastProxyMode = "";
   let proxySupported = null;
   let proxyLoading = false;
   let proxyReadSerial = 0;
@@ -939,13 +941,19 @@
     $("proxy-api-clear-row").hidden = !dynamic && first(proxyState, ["has_api_url"], proxyState?.settings?.has_api_url) !== true;
   }
   function loadProxyForm(data) {
-    if (proxyDirty) return;
+    // 有未保存修改时不覆盖；配置没变时也不重填，避免轮询把面板刷得跳来跳去。
     const settings = objectValue(data.settings);
+    const print = ProxyFormLogic.fingerprint(settings);
+    if (!ProxyFormLogic.shouldReload(proxyDirty, print, lastProxyPrint)) { return; }
+    lastProxyPrint = print;
     $("proxy-mode").value = first(settings, ["mode"], data.mode || "direct");
     for (const [id, field] of [["proxy-endpoint", "endpoint"], ["proxy-rotate-seconds", "rotate_seconds"], ["proxy-rotate-requests", "rotate_requests"], ["proxy-daily-limit", "daily_limit"], ["proxy-recovery-cooldown", "recovery_cooldown_seconds"], ["proxy-recovery-max", "recovery_max_attempts"]]) $(id).value = settings[field] == null ? "" : String(settings[field]);
     $("proxy-auto-recover").checked = settings.auto_recover === true;
     $("proxy-clear-auth").checked = false; $("proxy-clear-api").checked = false;
-    clearProxySecrets(); proxyVisibility();
+    clearProxySecrets();
+    // 只有模式真的变了才重算显隐，否则会引起布局跳动。
+    const mode = $("proxy-mode").value;
+    if (ProxyFormLogic.modeChanged(mode, lastProxyMode)) { lastProxyMode = mode; proxyVisibility(); }
   }
   function clearProxyForm() {
     proxyState = null; proxyDirty = false; proxySupported = null; proxyLoading = false; proxyReadSerial += 1;
@@ -2051,6 +2059,8 @@
     let payload; try { payload = proxyPayload(); } catch (error) { proxyError(error.message); return; }
     const name = nodeName();
     await post("proxy/config", payload, `${name} 的代理配置已保存。采集与自动恢复仍暂停；已有阻断、冷却和证据保留，点击开始或继续才运行。`, "POST", { pauseFirst: true, clearProxyDraft: true, proxyOperation: true, sensitiveValues: [payload.username, payload.password, payload.api_url] });
+    // 保存成功即视为"未保存修改"已清零；否则回读会被自己的 dirty 标记挡掉，看起来像没保存。
+    proxyDirty = false;
     // Show what the node actually stored instead of leaving the form on the values that were
     // typed, so a scope or normalisation difference cannot look like "设置了几次都对不上".
     await readProxy();
