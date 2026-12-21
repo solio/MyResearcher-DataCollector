@@ -336,15 +336,30 @@ for s in "${stocks[@]}"; do
   if [ "$BACKFILL_BROWSER_REUSE" = "1" ]; then
     SESSION_REPORT_FLAGS=(--report "$out" --error "$err" --)
   fi
-  PYTHONPATH=src "${BACKFILL_COMMAND[@]}" "${SESSION_REPORT_FLAGS[@]}" backfill \
-    --source eastmoney_guba --stock "$s" --data-dir data \
-    --list-only --acquisition-mode "$BACKFILL_ACQ_MODE" --confirm-live \
-    --challenge-wait "$CHALLENGE_WAIT" \
-    "${RANGE_FLAG[@]}" \
-    "${START_FLAG[@]}" \
-    "${LIST_CLICK_PAGING_FLAG[@]}" \
-    > "$out" 2>> "$err"
+  run_stock() {
+    PYTHONPATH=src "${BACKFILL_COMMAND[@]}" "${SESSION_REPORT_FLAGS[@]}" backfill \
+      --source eastmoney_guba --stock "$s" --data-dir data \
+      --list-only --acquisition-mode "$BACKFILL_ACQ_MODE" --confirm-live \
+      --challenge-wait "$CHALLENGE_WAIT" \
+      "${RANGE_FLAG[@]}" \
+      "${START_FLAG[@]}" \
+      "${LIST_CLICK_PAGING_FLAG[@]}" \
+      > "$out" 2>> "$err"
+  }
+  run_stock
   rc=$?
+
+  # 2026-12-06: 一次瞬时的 SQLite 写锁（busy_timeout 10 秒）会把报告写成 0 字节，
+  # 驱动据此判“报告不可读”并中止整条链——后面几十只全部不跑。
+  # 锁不是内容错误，重试一次即可；只在错误文本明确指向写锁时重试，不掩盖别的失败。
+  if [ "$rc" -ne 0 ] && grep -q "database is locked" "$err"; then
+    echo "RETRY_DB_LOCK stock=$s attempt=2 at=$(date -u +%FT%TZ)"
+    sleep 5
+    rm -f "$out"
+    : > "$err"
+    run_stock
+    rc=$?
+  fi
 
   verdict=$("$PY" - "$s" "$out" <<'PY'
 import json, sys
