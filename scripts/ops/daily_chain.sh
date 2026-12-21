@@ -120,7 +120,8 @@ caffeinate -dims -w $$ &
 CAFFEINATE_PID=$!
 
 (
-  DAYS=${DAYS:-2} zsh scripts/ops/backfill_all_stocks.sh
+  # 遇到「请重新登录」时 backfill 会保留浏览器停下等操作员；日常链里最多等 10 分钟
+  DAYS=${DAYS:-2} LOGIN_WAIT_SECONDS=${LOGIN_WAIT_SECONDS:-600} zsh scripts/ops/backfill_all_stocks.sh
   echo "[daily] $(date '+%F %T') backfill exit=$?"
   zsh scripts/ops/enrich_all_stocks.sh
   echo "[daily] $(date '+%F %T') enrich exit=$?"
