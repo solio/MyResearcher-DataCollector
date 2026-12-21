@@ -24,6 +24,7 @@ from myresearcher_collector.models import (
 
 from .parser import (
     GubaDetailMismatch,
+    GubaLoginRequired,
     GubaParseError,
     GubaSchemaMismatch,
     SCHEMA_VERSION,
@@ -560,6 +561,10 @@ class EastmoneyGubaCollector:
             page_ref = self.evidence_store.put("list", None, raw_page)
             try:
                 parsed_page = parse_list_page(html, stock_code)
+            except GubaLoginRequired as exc:
+                counters.pages_failed += 1
+                failures.append(f"page {page_number}: login_required ({exc})")
+                return CollectionResult(CollectionStatus.SPEC_MISMATCH, items, counters, failures, "login_required", watermark)
             except GubaSchemaMismatch as exc:
                 counters.pages_failed += 1
                 failures.append(f"page {page_number}: schema_mismatch")
@@ -953,6 +958,12 @@ class EastmoneyGubaCollector:
             page_ref = self.evidence_store.put("list", None, raw_page)
             try:
                 parsed_page = parse_list_page(html, stock_code)
+            except GubaLoginRequired as exc:
+                counters.pages_failed += 1
+                counters.records_failed += 1
+                failures.append(f"page {page_number}: login_required ({exc})")
+                stop_reason = "login_required"
+                break
             except GubaSchemaMismatch:
                 counters.pages_failed += 1
                 counters.records_failed += 1
@@ -1063,7 +1074,7 @@ class EastmoneyGubaCollector:
 
         if stop_reason == "cancelled":
             status = CollectionStatus.CANCELLED
-        elif stop_reason == "schema_mismatch":
+        elif stop_reason in {"schema_mismatch", "login_required"}:
             status = CollectionStatus.SPEC_MISMATCH
         elif (
             counters.details_requested > 0

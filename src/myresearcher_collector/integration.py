@@ -28,7 +28,7 @@ from .sources.eastmoney_guba.collector import (
     Transport,
 )
 from .sources.eastmoney_guba.acquisition import BROWSER_DOM_SNAPSHOT, HTTP_RESPONSE
-from .sources.eastmoney_guba.parser import is_access_block_page
+from .sources.eastmoney_guba.parser import GubaLoginRequired, is_access_block_page
 from .sources.xueqiu.browser_transport import XueqiuTransport, redact_xueqiu_url
 from .sources.xueqiu.collector import (
     CollectorConfig as XueqiuCollectorConfig,
@@ -344,6 +344,25 @@ def execute_and_persist_simple_backfill_collection(
                     probe=_probe,
                 )
                 traversal_start_page = seek_proof.start_page
+            except GubaLoginRequired as exc:
+                # The seek probe landed on a page that asks for login. Same stop
+                # as the main loop: name it, keep everything collected so far,
+                # and let the operator look before continuing.
+                return PersistentBackfillCollection(
+                    run_id="simple-" + uuid.uuid4().hex,
+                    execution=BackfillCollectionResult(
+                        result=CollectionResult(
+                            CollectionStatus.SPEC_MISMATCH, [], RuntimeCounters(),
+                            [f"login_required (time seek probe): {exc}"], "login_required", None, None,
+                        ), pages_scanned=0, records_received=0, records_in_range=0,
+                        records_failed=0, earliest_observed_at=None,
+                        latest_observed_at=None, range_complete=False,
+                    ),
+                    db_path=Path(db_path), raw_data_dir=Path(db_path).parent,
+                    records_new=0, records_existing=0, records_versioned=0,
+                    checkpoint_before=None, checkpoint_after=None,
+                    start_page=traversal_start_page,
+                )
             except Exception as exc:
                 return PersistentBackfillCollection(
                     run_id="simple-" + uuid.uuid4().hex,

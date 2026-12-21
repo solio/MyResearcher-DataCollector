@@ -9,6 +9,7 @@ import pytest
 
 from myresearcher_collector.sources.eastmoney_guba.parser import (
     GubaDetailMismatch,
+    GubaLoginRequired,
     GubaParseError,
     GubaSchemaMismatch,
     merge_list_and_detail,
@@ -108,6 +109,26 @@ def test_detail_empty_title_uses_list_title_for_real_historical_shape() -> None:
 def test_malformed_embedded_payload_is_schema_mismatch() -> None:
     with pytest.raises(GubaSchemaMismatch):
         parse_list_page(fixture("malformed_page.html"), "600001")
+
+
+def test_login_required_page_is_its_own_error_not_schema_mismatch() -> None:
+    html = (
+        "<!doctype html><html><body><script>var article_list="
+        '{"re":[],"count":0,"error_code":22,"rc":0,"me":"为了您的帐号安全，请重新登录!"}'
+        ";</script></body></html>"
+    )
+    with pytest.raises(GubaLoginRequired):
+        parse_list_page(html, "600001")
+
+
+def test_other_non_success_payload_stays_schema_mismatch() -> None:
+    html = (
+        "<!doctype html><html><body><script>var article_list="
+        '{"re":[],"count":0,"error_code":7,"rc":0,"me":"系统繁忙"}'
+        ";</script></body></html>"
+    )
+    with pytest.raises(GubaSchemaMismatch):
+        parse_list_page(html, "600001")
 
 
 def test_missing_identity_is_rejected_without_fallback() -> None:

@@ -42,6 +42,29 @@ class GubaDetailMismatch(GubaSchemaMismatch):
     """List identity and detail identity disagree."""
 
 
+class GubaLoginRequired(GubaParseError):
+    """The list endpoint asks the visitor to log in (error_code 22).
+
+    Observed 2026-12-21: anonymous list paging is capped at five pages; page 6+
+    answers HTTP 200 with ``rc=0, error_code=22, me="为了您的帐号安全，请重新登录!"``
+    while the page shell itself is intact. That is neither a schema change nor a
+    captcha -- it is an operator decision point, so it gets its own error and a
+    ``login_required`` stop reason instead of being folded into schema_mismatch.
+    """
+
+
+_LOGIN_MESSAGE_MARKERS = ("重新登录", "请登录")
+
+
+def _login_required_reason(payload: dict[str, Any]) -> str | None:
+    if str(payload.get("error_code", "")) == "22":
+        return str(payload.get("me") or "error_code=22")
+    message = payload.get("me")
+    if isinstance(message, str) and any(marker in message for marker in _LOGIN_MESSAGE_MARKERS):
+        return message
+    return None
+
+
 def is_access_block_page(html: str) -> bool:
     """Recognize the observed Eastmoney identity-verification HTML shell.
 
@@ -320,6 +343,9 @@ def parse_list_page(html: str, requested_bar_code: str) -> GubaPage:
         raise GubaSchemaMismatch("list response is empty")
     payload = _embedded_json(html, "article_list")
     if payload.get("rc") != 1:
+        login_reason = _login_required_reason(payload)
+        if login_reason is not None:
+            raise GubaLoginRequired(f"list response requires login: {login_reason}")
         raise GubaSchemaMismatch("list response is not source-success")
     rows = payload.get("re")
     if not isinstance(rows, list):

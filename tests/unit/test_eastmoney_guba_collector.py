@@ -662,3 +662,32 @@ def test_partial_run_does_not_advance_watermark() -> None:
 
     assert result.status is CollectionStatus.PARTIAL_COLLECTION
     assert result.watermark == original
+
+
+def login_required_response() -> HttpResponse:
+    payload = {"rc": 0, "re": [], "count": 0, "error_code": 22, "me": "为了您的帐号安全，请重新登录!"}
+    html = (
+        "<!doctype html><html><body><script>var article_list="
+        f"{json.dumps(payload, ensure_ascii=False)};</script></body></html>"
+    )
+    return HttpResponse(200, html.encode(), {})
+
+
+def test_page_requiring_login_stops_with_login_required() -> None:
+    page1, page2, page3, detail1 = urls()
+    detail2 = "https://guba.eastmoney.com/news,600001,1002.html"
+    run, _ = collector(
+        {
+            page1: response("list_page_1.html"),
+            page2: login_required_response(),
+            detail1: response("detail_1001.html"),
+            detail2: response("detail_1002.html"),
+        }
+    )
+
+    result = run.collect("600001")
+
+    assert result.status is CollectionStatus.SPEC_MISMATCH
+    assert result.stop_reason == "login_required"
+    assert any("login_required" in failure for failure in result.failures)
+    assert result.items  # page 1 rows survived the stop

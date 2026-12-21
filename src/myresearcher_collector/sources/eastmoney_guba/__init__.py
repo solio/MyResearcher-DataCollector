@@ -24,6 +24,7 @@ from .existing_chrome import (
 )
 from .parser import (
     GubaDetailMismatch,
+    GubaLoginRequired,
     GubaParseError,
     GubaSchemaMismatch,
     SCHEMA_VERSION,
@@ -46,6 +47,7 @@ __all__ = [
     "EastmoneyExistingChromeDomTransport",
     "ExistingChromeAcquisitionError",
     "GubaDetailMismatch",
+    "GubaLoginRequired",
     "GubaParseError",
     "GubaSchemaMismatch",
     "SCHEMA_VERSION",

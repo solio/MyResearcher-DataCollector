@@ -396,7 +396,12 @@ print(
     f" to={d.get('effective_to_time')}"
 )
 if d.get("status") != "SUCCESS":
-    print("STOP collection_failed")
+    if d.get("stop_reason") == "login_required":
+        print("STOP login_required")
+        for failure in (d.get("failures") or [])[:3]:
+            print(f"STOP_DETAIL {failure}")
+    else:
+        print("STOP collection_failed")
 PY
 )
   echo "$verdict"
@@ -407,6 +412,15 @@ PY
   case "$verdict" in
     *"STOP unreadable_report"*)
       echo "HALT_ON_UNREADABLE_REPORT stock=$s exit=$rc at=$(date -u +%FT%TZ)"
+      echo "RESUME_HINT: re-run this script to continue from stock=$s"
+      coverage_report
+      day_count_report AFTER
+      echo "ALL_DONE_HALTED $(date -u +%FT%TZ)"
+      exit 0
+      ;;
+    *"STOP login_required"*)
+      echo "HALT_ON_LOGIN_REQUIRED stock=$s exit=$rc at=$(date -u +%FT%TZ)"
+      echo "PAUSED_FOR_OPERATOR: 股吧列表返回「请重新登录」(error_code=22)，已在此停下，等你查看后再继续"
       echo "RESUME_HINT: re-run this script to continue from stock=$s"
       coverage_report
       day_count_report AFTER

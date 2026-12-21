@@ -349,3 +349,30 @@ def test_bf_020_all_candidate_details_failed_is_collection_failed() -> None:
     assert result.result.status is CollectionStatus.COLLECTION_FAILED
     assert result.result.stop_reason == "all_candidate_details_failed"
     assert result.range_complete is False
+
+
+def login_required_page() -> HttpResponse:
+    payload = {"rc": 0, "re": [], "count": 0, "error_code": 22, "me": "为了您的帐号安全，请重新登录!"}
+    html = f"<script>var article_list={json.dumps(payload, ensure_ascii=False)};</script>"
+    return HttpResponse(200, html.encode(), {})
+
+
+def test_login_required_on_page_two_stops_with_its_own_reason() -> None:
+    p1 = EastmoneyGubaCollector.list_url("600001", 1)
+    p2 = EastmoneyGubaCollector.list_url("600001", 2)
+    d1 = "https://guba.eastmoney.com/news,600001,1001.html"
+    collector, _ = make_collector({
+        p1: synthetic_page(("1001", "2026-08-10 10:00:00")),
+        p2: login_required_page(),
+        d1: synthetic_detail("1001", "2026-08-10 10:00:00"),
+    })
+
+    result = collector.collect_backfill(
+        "600001", from_time=datetime(2026, 8, 1, tzinfo=timezone.utc),
+        to_time=datetime(2026, 8, 11, tzinfo=timezone.utc), max_pages=3,
+    )
+
+    assert result.result.status is CollectionStatus.SPEC_MISMATCH
+    assert result.result.stop_reason == "login_required"
+    assert any("login_required" in failure for failure in result.result.failures)
+    assert result.range_complete is False
