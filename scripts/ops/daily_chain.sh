@@ -42,6 +42,7 @@ for l in bf:
     k = m.group(1) if m else "unknown"
     reasons[k] = reasons.get(k, 0) + 1
 ok = sum(1 for l in bf if "status=SUCCESS" in l)
+failed_stat = sum(1 for l in bf if "status=SUCCESS" not in l)
 req = sum(int(m.group(1)) for m in (re.match(r"STAT requested=(\d+) success=(\d+) failed=(\d+)", l) for l in en) if m)
 succ = sum(int(m.group(2)) for m in (re.match(r"STAT requested=(\d+) success=(\d+) failed=(\d+)", l) for l in en) if m)
 fail = sum(int(m.group(3)) for m in (re.match(r"STAT requested=(\d+) success=(\d+) failed=(\d+)", l) for l in en) if m)
@@ -57,7 +58,10 @@ except Exception as exc:
 
 print("========== 本轮报告 ==========")
 halted = list(dict.fromkeys(l for l in halts if l.startswith("HALT_ON_")))
-print(f"backfill  {len(bf) + len(halted)} 只：成功 {ok}，中止 {len(halted)}，pages {pages}")
+# A stock halted by a non-SUCCESS report already has its STAT line; only a halt
+# without one (e.g. unreadable report) is an extra stock. Counting both doubled it.
+halted_count = failed_stat + max(0, len(halted) - failed_stat)
+print(f"backfill  {ok + halted_count} 只：成功 {ok}，中止 {halted_count}，pages {pages}")
 for k, v in sorted(reasons.items(), key=lambda kv: -kv[1]):
     print(f"          {k} × {v}")
 print(f"enrich    {len(en)} 段，请求 {req}，成功 {succ}，失败 {fail}")
@@ -65,6 +69,8 @@ print("入库      " + "  ".join(f"{d} {n}" for d, n in recent) + f"   | 总帖�
 if halts:
     for h in halts:
         print(f"中止      {h.strip()[:120]}")
+    if any("LOGIN_REQUIRED" in h for h in halts):
+        print("备注      股吧列表从第 6 页起要求登录（error_code=22「请重新登录」），已停下等你查看")
 else:
     print("中止      无")
 print("==============================")
