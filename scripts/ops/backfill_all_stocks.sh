@@ -262,52 +262,6 @@ cleanup_browser_session() {
     rmdir "$SESSION_DIR" 2>/dev/null || true
   fi
 }
-# session → playwright node → Chrome 主进程。操作员关掉浏览器窗口 = Chrome 进程消失。
-browser_window_alive() {
-  local pid=$1 child
-  case "$(ps -p "$pid" -o comm= 2>/dev/null)" in
-    *"Google Chrome"*|*Chromium*) return 0 ;;
-  esac
-  for child in $(pgrep -P "$pid" 2>/dev/null); do
-    browser_window_alive "$child" && return 0
-  done
-  return 1
-}
-# 2026-12-21: 遇到「请重新登录」时不要立刻 exit —— EXIT trap 会 kill 掉共享浏览器，
-# 操作员连页面都看不到。保持浏览器会话，停在这里等操作员看完：
-#   结束等待：kill -USR1 <pid> / touch 该文件 / Ctrl-C / 直接关掉浏览器窗口
-# （共享 session 是 fail-closed 的，上一只不成功就不让复用，所以等待结束后是退出重跑，
-#   不是在同一 session 里重试。）
-wait_for_operator() {
-  local stock=$1
-  local resume_file="$REPO/runtime/.login-required.resume"
-  local limit=${LOGIN_WAIT_SECONDS:-1800}
-  local waited=0 resumed=0
-  rm -f "$resume_file"
-  trap 'resumed=1' USR1
-  echo "WAITING_FOR_OPERATOR pid=$$ stock=$stock timeout=${limit}s"
-  echo "  · 浏览器保持打开；请查看页面并处理（匿名列表只开放前 5 页）"
-  echo "  · 看完结束等待：kill -USR1 $$   或   touch $resume_file"
-  echo "  · 或 Ctrl-C / 直接关掉浏览器窗口"
-  while [ "$resumed" -eq 0 ] && [ ! -f "$resume_file" ]; do
-    if [ -n "$SESSION_PID" ] && { ! kill -0 "$SESSION_PID" 2>/dev/null || ! browser_window_alive "$SESSION_PID"; }; then
-      echo "OPERATOR_STOPPED reason=browser_closed stock=$stock at=$(date -u +%FT%TZ)"
-      trap - USR1
-      return 1
-    fi
-    if [ "$limit" -gt 0 ] && [ "$waited" -ge "$limit" ]; then
-      echo "OPERATOR_STOPPED reason=wait_timeout stock=$stock waited=${waited}s"
-      trap - USR1
-      return 1
-    fi
-    sleep 1
-    waited=$((waited + 1))
-  done
-  rm -f "$resume_file"
-  trap - USR1
-  echo "WAIT_ENDED stock=$stock at=$(date -u +%FT%TZ)"
-  return 0
-}
 trap cleanup_browser_session EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -329,6 +283,7 @@ if [ "$BACKFILL_BROWSER_REUSE" = "1" ]; then
 else
   BACKFILL_COMMAND=("$PY" -m myresearcher_collector.cli.main)
 fi
+login_skipped=()
 for s in "${stocks[@]}"; do
   out="$LOG_DIR/backfill-$s-$RUN_TAG.json"
   err="$LOG_DIR/backfill-$s-$RUN_TAG.err"
@@ -465,14 +420,10 @@ PY
       exit 0
       ;;
     *"STOP login_required"*)
-      echo "HALT_ON_LOGIN_REQUIRED stock=$s exit=$rc at=$(date -u +%FT%TZ)"
-      echo "PAUSED_FOR_OPERATOR: 股吧列表返回「请重新登录」(error_code=22)，浏览器保持打开，等你查看"
-      wait_for_operator "$s" || true
-      echo "RESUME_HINT: 重跑本脚本会从 stock=$s 继续（前面已覆盖的会自动跳过）"
-      coverage_report
-      day_count_report AFTER
-      echo "ALL_DONE_HALTED $(date -u +%FT%TZ)"
-      exit 0
+      echo "SKIP_LOGIN_REQUIRED stock=$s exit=$rc at=$(date -u +%FT%TZ)"
+      echo "  · 股吧列表第 6 页起返回「请重新登录」(error_code=22)；跳过这只，继续队列里后面的"
+      login_skipped+=("$s")
+      continue
       ;;
     *"STOP collection_failed"*)
       echo "HALT_ON_COLLECTION_FAILED stock=$s exit=$rc at=$(date -u +%FT%TZ)"
@@ -487,4 +438,9 @@ done
 
 coverage_report
 day_count_report AFTER
-echo "ALL_DONE $(date -u +%FT%TZ)"
+if [ ${#login_skipped[@]} -gt 0 ]; then
+  echo "SKIPPED_LOGIN_REQUIRED count=${#login_skipped[@]} stocks=${login_skipped[*]}"
+  echo "ALL_DONE_WITH_SKIPS $(date -u +%FT%TZ)"
+else
+  echo "ALL_DONE $(date -u +%FT%TZ)"
+fi

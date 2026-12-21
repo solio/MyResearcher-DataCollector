@@ -43,6 +43,7 @@ for l in bf:
     reasons[k] = reasons.get(k, 0) + 1
 ok = sum(1 for l in bf if "status=SUCCESS" in l)
 failed_stat = sum(1 for l in bf if "status=SUCCESS" not in l)
+skipped = sum(1 for l in bf if "stop_reason=login_required" in l)
 req = sum(int(m.group(1)) for m in (re.match(r"STAT requested=(\d+) success=(\d+) failed=(\d+)", l) for l in en) if m)
 succ = sum(int(m.group(2)) for m in (re.match(r"STAT requested=(\d+) success=(\d+) failed=(\d+)", l) for l in en) if m)
 fail = sum(int(m.group(3)) for m in (re.match(r"STAT requested=(\d+) success=(\d+) failed=(\d+)", l) for l in en) if m)
@@ -60,8 +61,12 @@ print("========== 本轮报告 ==========")
 halted = list(dict.fromkeys(l for l in halts if l.startswith("HALT_ON_")))
 # A stock halted by a non-SUCCESS report already has its STAT line; only a halt
 # without one (e.g. unreadable report) is an extra stock. Counting both doubled it.
-halted_count = failed_stat + max(0, len(halted) - failed_stat)
-print(f"backfill  {ok + halted_count} 只：成功 {ok}，中止 {halted_count}，pages {pages}")
+halted_count = failed_stat + max(0, len(halted) - failed_stat) - skipped
+total_stocks = ok + failed_stat + max(0, len(halted) - failed_stat)
+if skipped:
+    print(f"backfill  {total_stocks} 只：成功 {ok}，跳过 {skipped}，中止 {halted_count}，pages {pages}")
+else:
+    print(f"backfill  {total_stocks} 只：成功 {ok}，中止 {halted_count}，pages {pages}")
 for k, v in sorted(reasons.items(), key=lambda kv: -kv[1]):
     print(f"          {k} × {v}")
 print(f"enrich    {len(en)} 段，请求 {req}，成功 {succ}，失败 {fail}")
@@ -69,10 +74,10 @@ print("入库      " + "  ".join(f"{d} {n}" for d, n in recent) + f"   | 总帖�
 if halts:
     for h in halts:
         print(f"中止      {h.strip()[:120]}")
-    if any("LOGIN_REQUIRED" in h for h in halts):
-        print("备注      股吧列表从第 6 页起要求登录（error_code=22「请重新登录」），已停下等你查看")
 else:
     print("中止      无")
+if skipped:
+    print(f"备注      股吧列表从第 6 页起要求登录（error_code=22「请重新登录」），跳过 {skipped} 只，其余继续")
 print("==============================")
 PY
 }
@@ -120,8 +125,7 @@ caffeinate -dims -w $$ &
 CAFFEINATE_PID=$!
 
 (
-  # 遇到「请重新登录」时 backfill 会保留浏览器停下等操作员；日常链里最多等 10 分钟
-  DAYS=${DAYS:-2} LOGIN_WAIT_SECONDS=${LOGIN_WAIT_SECONDS:-600} zsh scripts/ops/backfill_all_stocks.sh
+  DAYS=${DAYS:-2} zsh scripts/ops/backfill_all_stocks.sh
   echo "[daily] $(date '+%F %T') backfill exit=$?"
   zsh scripts/ops/enrich_all_stocks.sh
   echo "[daily] $(date '+%F %T') enrich exit=$?"

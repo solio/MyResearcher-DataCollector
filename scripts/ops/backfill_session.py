@@ -107,7 +107,13 @@ class BrowserSession:
                     # reason to halt the batch.
                     self.halted = bool(result.get("stopped")) or int(result.get("failed") or 0) > 0
                 else:
-                    self.halted = result.get("status") != "SUCCESS"
+                    # login_required is a per-stock boundary (anonymous list paging caps
+                    # at page 5), not a session-level failure: the driver skips that stock
+                    # and keeps going, so the shared browser must stay usable. The call
+                    # still reports exit_code 1 for that stock.
+                    failed = result.get("status") != "SUCCESS"
+                    self.halted = failed and result.get("stop_reason") != "login_required"
+                    return {"exit_code": 1 if failed else 0}
                 return {"exit_code": 1 if self.halted else 0}
             except Exception as exc:
                 self.halted = True

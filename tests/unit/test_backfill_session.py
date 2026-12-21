@@ -121,3 +121,28 @@ def test_session_client_argument_boundary_and_acknowledgement(tmp_path):
             worker.join(timeout=2)
         assert completed.returncode == 0, completed.stderr
         assert received == [data]
+
+
+def test_login_required_is_per_stock_and_does_not_stop_the_session(tmp_path):
+    calls = []
+    class Browser:
+        closed = False
+        def close(self):
+            self.closed = True
+    browser = Browser()
+    results = iter([
+        {"status": "SPEC_MISMATCH", "stop_reason": "login_required"},
+        {"status": "SUCCESS", "stop_reason": "backfill_range_complete"},
+    ])
+    def execute(args, transport):
+        calls.append(args.stock)
+        return next(results)
+    session = module.BrowserSession(factory=lambda args: browser, execute=execute)
+    try:
+        assert session.run(request(tmp_path, "600001")) == {"exit_code": 1}
+        assert session.halted is False
+        assert session.run(request(tmp_path, "600002")) == {"exit_code": 0}
+        assert calls == ["600001", "600002"]
+    finally:
+        session.close()
+    assert browser.closed is True
