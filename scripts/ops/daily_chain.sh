@@ -53,7 +53,25 @@ starts = [i for i, l in enumerate(lines) if l.startswith("[daily]") and "开始"
 body = lines[starts[-1]:] if starts else lines
 
 bf_exit_idx = next((i for i, l in enumerate(body) if l.startswith("[daily]") and "backfill exit=" in l), None)
-bf_body = body[:bf_exit_idx + 1] if bf_exit_idx is not None else body
+bf_raw = body[:bf_exit_idx + 1] if bf_exit_idx is not None else body
+# 主队列与 login_required 登录补跑分开统计（同一只股票可能两边都有 STAT，不能相加）
+bf_body = []
+fb_blocks = []
+_in_fb = False
+for _l in bf_raw:
+    if _l.startswith("LOGIN_FALLBACK_BEGIN"):
+        _in_fb = True
+        fb_blocks.append([[], False])
+        continue
+    if _l.startswith("LOGIN_FALLBACK_END"):
+        if fb_blocks:
+            fb_blocks[-1][1] = True
+        _in_fb = False
+        continue
+    if _in_fb:
+        fb_blocks[-1][0].append(_l)
+    else:
+        bf_body.append(_l)
 en_body = body[bf_exit_idx + 1:] if bf_exit_idx is not None else []
 en_exit_idx = next((i for i, l in enumerate(en_body) if l.startswith("[daily]") and "enrich exit=" in l), None)
 
@@ -178,6 +196,17 @@ def bf_section():
         out.append(f"  DAYCOUNT {tstr} | 日增量 {dstr}")
     for h in bf_halts:
         out.append(f"  中止 {h.strip()[:120]}")
+    if fb_blocks:
+        for _fl, _fclosed in fb_blocks:
+            _fs = [l for l in _fl if l.startswith("STAT status=")]
+            _fok = sum(1 for l in _fs if "status=SUCCESS" in l)
+            _fskip = sum(1 for l in _fs if "stop_reason=login_required" in l)
+            _fpages = sum(int(m.group(1)) for m in (re.search(r"pages=(\d+)", l) for l in _fs) if m)
+            _tag = "补跑(登录 profile)" if _fclosed else "补跑(登录 profile·进行中或中断前)"
+            out.append(f"  {_tag}: 已出 STAT {len(_fs)} 只，成功 {_fok}，仍 login_required {_fskip}，pages {_fpages}")
+    fb_skips = [l for l in bf_raw if l.startswith("LOGIN_FALLBACK_SKIP")]
+    for _sl in fb_skips:
+        out.append("  " + _sl.strip())
     return out
 
 def en_section():

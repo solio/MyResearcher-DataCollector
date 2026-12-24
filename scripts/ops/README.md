@@ -1537,3 +1537,28 @@ run within `--cooldown-min` of its previous run unless `--force` is given, becau
 back-to-back runs from brand-new profiles present the source with repeated cold
 fingerprints and measurably worsen the blocking (see the three 2026-09-23 runs
 above).
+
+## login_required（第 6 页起需登录）的登录 profile 补跑（2026-12-24）
+
+背景：匿名列表翻页第 6 页起可能返回 `error_code=22`（`stop_reason=login_required`），
+主队列按 `login_required` 边界跳过该股继续后面的股票。共享浏览器会话（`backfill_session.py`）
+不允许一批内换 profile（`settings != self.settings` 直接报错），所以不在会话中途换。
+
+流程（`scripts/ops/backfill_all_stocks.sh` 自动执行）：
+
+1. 主队列照旧跑；`login_required` 的股票收进 `login_skipped`，脚本继续跑完其它股票。
+2. 主队列其它异常中止（`HALT_ON_*`）时不补跑，保持原 fail-closed 行为。
+3. 主队列正常结束后（`SKIPPED_LOGIN_REQUIRED` 非空）：
+   - 检查 `LOGIN_FALLBACK_PROFILE_DIR`（默认 `.runtime/browser-profiles/eastmoney-login-persistent`）
+     目录存在、`SingletonLock` 指向的 pid 未存活（未被浏览器占用）；
+   - 先关闭主匿名会话 `cleanup_browser_session`，再输出 `LOGIN_FALLBACK_BEGIN` 标记，
+     以 `STOCKS=<跳过名单>`、`BACKFILL_PROFILE_DIR=<登录 profile>`、`LOGIN_FALLBACK_ACTIVE=1`
+     重新调用本脚本一次（复用同一个窗口参数 DAYS/FROM/TO、同样的 `--profile-dir` 传参）；
+   - `LOGIN_FALLBACK_ACTIVE=1` 内若仍遇到 `login_required` 只记入 `FALLBACK_REMAINING_SKIPPED`，
+     不再递归；结束后输出 `LOGIN_FALLBACK_END`。
+4. `daily_chain.sh` 报告把主队列与补跑分开展示：主队列不重复计数，`补跑(登录 profile)` 单列
+   成功数与仍 `login_required` 数；补跑中途被打断也能显示已完成进度（标记 `进行中或中断前`）。
+
+参数：
+- `LOGIN_FALLBACK_PROFILE_DIR`：默认 `.runtime/browser-profiles/eastmoney-login-persistent`；设为 `""` 关闭补跑。
+- `BACKFILL_PROFILE_DIR`：单独让某次 backfill 使用指定 profile（传 `--profile-dir`），不触发额外补跑。

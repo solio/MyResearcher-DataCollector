@@ -88,6 +88,16 @@ TO=${TO:-$(date +%F)}
 CHALLENGE_WAIT=${CHALLENGE_WAIT:-180}
 BACKFILL_BROWSER_REUSE=${BACKFILL_BROWSER_REUSE:-1}
 BACKFILL_ACQ_MODE=${BACKFILL_ACQ_MODE:-managed-chromium}
+
+# 已登录 profile 补跑（2026-12-24）：
+#   匿名列表翻页第 6 页起可能触发 login_required（error_code=22）→ 主队列跳过。
+#   共享浏览器会话不允许中途换 profile（backfill_session.py 校验 settings），
+#   因此主队列结束后用已登录持久 profile 另起会话，只对跳过的股票补跑一次。
+#   LOGIN_FALLBACK_PROFILE_DIR 设为 "" 可关闭补跑；嵌套补跑内部 LOGIN_FALLBACK_ACTIVE=1 防递归。
+LOGIN_FALLBACK_PROFILE_DIR=${LOGIN_FALLBACK_PROFILE_DIR-.runtime/browser-profiles/eastmoney-login-persistent}
+LOGIN_FALLBACK_ACTIVE=${LOGIN_FALLBACK_ACTIVE:-0}
+# 指定本轮 backfill 使用哪个浏览器 profile（传 CLI --profile-dir；默认空=匿名/默认）
+BACKFILL_PROFILE_DIR=${BACKFILL_PROFILE_DIR:-}
 # Turn pages after the first by clicking the page's own pager anchor instead of
 # navigating to `f_<n>.html`, so each page request is a same-origin in-page
 # navigation carrying a Referer. OFF by default -- it changes the shape of every
@@ -101,6 +111,9 @@ LIST_CLICK_PAGING=${LIST_CLICK_PAGING:-0}
 LOG_DIR="$REPO/runtime/logs"
 mkdir -p "$LOG_DIR"
 cd "$REPO" || exit 9
+
+case "$LOGIN_FALLBACK_PROFILE_DIR" in ""|/*) ;; *) LOGIN_FALLBACK_PROFILE_DIR="$REPO/$LOGIN_FALLBACK_PROFILE_DIR" ;; esac
+case "$BACKFILL_PROFILE_DIR" in ""|/*) ;; *) BACKFILL_PROFILE_DIR="$REPO/$BACKFILL_PROFILE_DIR" ;; esac
 
 RUN_TAG=$(date -u +%Y%m%d)
 # Ordered by expected volume (desc), matching the enrichment driver.
@@ -337,9 +350,14 @@ for s in "${stocks[@]}"; do
   if [ "$BACKFILL_BROWSER_REUSE" = "1" ]; then
     SESSION_REPORT_FLAGS=(--report "$out" --error "$err" --)
   fi
+  PROFILE_FLAG=()
+  if [ -n "$BACKFILL_PROFILE_DIR" ]; then
+    PROFILE_FLAG=(--profile-dir "$BACKFILL_PROFILE_DIR")
+  fi
   run_stock() {
     PYTHONPATH=src "${BACKFILL_COMMAND[@]}" "${SESSION_REPORT_FLAGS[@]}" backfill \
       --source eastmoney_guba --stock "$s" --data-dir data \
+      "${PROFILE_FLAG[@]}" \
       --list-only --acquisition-mode "$BACKFILL_ACQ_MODE" --confirm-live \
       --challenge-wait "$CHALLENGE_WAIT" \
       "${RANGE_FLAG[@]}" \
@@ -438,9 +456,53 @@ done
 
 coverage_report
 day_count_report AFTER
-if [ ${#login_skipped[@]} -gt 0 ]; then
-  echo "SKIPPED_LOGIN_REQUIRED count=${#login_skipped[@]} stocks=${login_skipped[*]}"
-  echo "ALL_DONE_WITH_SKIPS $(date -u +%FT%TZ)"
-else
+if [ ${#login_skipped[@]} -lt 1 ]; then
   echo "ALL_DONE $(date -u +%FT%TZ)"
+  exit 0
 fi
+echo "SKIPPED_LOGIN_REQUIRED count=${#login_skipped[@]} stocks=${login_skipped[*]}"
+echo "ALL_DONE_WITH_SKIPS $(date -u +%FT%TZ)"
+
+if [ "${LOGIN_FALLBACK_ACTIVE}" = "1" ]; then
+  # 当前就是补跑：不递归，如实记录补跑后仍未登录成功的票
+  echo "FALLBACK_REMAINING_SKIPPED count=${#login_skipped[@]} stocks=${login_skipped[*]}"
+  exit 0
+fi
+if [ -z "$LOGIN_FALLBACK_PROFILE_DIR" ]; then
+  echo "LOGIN_FALLBACK_SKIP reason=disabled_by_env"
+  exit 0
+fi
+if [ ! -d "$LOGIN_FALLBACK_PROFILE_DIR" ]; then
+  echo "LOGIN_FALLBACK_SKIP reason=profile_missing path=$LOGIN_FALLBACK_PROFILE_DIR"
+  exit 0
+fi
+# Chromium SingletonLock 指向 <host>-<pid>，若 pid 仍存活说明 profile 被别的浏览器占用
+_lf_busy_pid=""
+if [ -e "$LOGIN_FALLBACK_PROFILE_DIR/SingletonLock" ] || [ -L "$LOGIN_FALLBACK_PROFILE_DIR/SingletonLock" ]; then
+  _lf_link=$(readlink "$LOGIN_FALLBACK_PROFILE_DIR/SingletonLock" 2>/dev/null || echo "")
+  _lf_pid=${_lf_link##*-}
+  case "$_lf_pid" in
+    ''|*[!0-9]*) ;;
+    *) if [ "$_lf_pid" != "$$" ] && kill -0 "$_lf_pid" 2>/dev/null; then _lf_busy_pid=$_lf_pid; fi ;;
+  esac
+fi
+if [ -n "$_lf_busy_pid" ]; then
+  echo "LOGIN_FALLBACK_SKIP reason=profile_busy pid=$_lf_busy_pid path=$LOGIN_FALLBACK_PROFILE_DIR"
+  exit 0
+fi
+
+# 先关闭主匿名会话再补跑：同一 profile 不并发、两台浏览器不并存
+cleanup_browser_session
+SESSION_PID=""
+SESSION_DIR=""
+echo "LOGIN_FALLBACK_BEGIN profile=$LOGIN_FALLBACK_PROFILE_DIR stocks=${login_skipped[*]} at=$(date -u +%FT%TZ)"
+env STOCKS="${login_skipped[*]}" \
+    DAYS="$DAYS" FROM="$FROM" TO="$TO" \
+    START_FORCE_PAGE_1="${START_FORCE_PAGE_1:-0}" \
+    LIST_CLICK_PAGING="$LIST_CLICK_PAGING" CHALLENGE_WAIT="$CHALLENGE_WAIT" \
+    BACKFILL_ACQ_MODE="$BACKFILL_ACQ_MODE" BACKFILL_BROWSER_REUSE="$BACKFILL_BROWSER_REUSE" \
+    BACKFILL_PROFILE_DIR="$LOGIN_FALLBACK_PROFILE_DIR" \
+    LOGIN_FALLBACK_ACTIVE=1 PY="$PY" \
+    zsh "${0:A}"
+_lf_rc=$?
+echo "LOGIN_FALLBACK_END rc=$_lf_rc at=$(date -u +%FT%TZ)"
