@@ -107,7 +107,7 @@ if cur_idx is not None:
         cur_stock = None
 
 # enrich jsonl 增量（用于算“当前这只已发多少请求”与“本轮 enrich 累计落盘条数”）
-baseline = 0
+baseline = None
 for l in en_body:
     m = re.search(r"jsonl_baseline=(\d+)", l)
     if m:
@@ -116,7 +116,7 @@ j_total = 0
 j_res = Counter()
 j_cur = 0
 j_path = repo / "runtime/logs/eastmoney-detail-enrichment.jsonl"
-if j_path.exists():
+if baseline is not None and j_path.exists():
     try:
         with open(j_path, encoding="utf-8", errors="replace") as f:
             for idx, line in enumerate(f):
@@ -190,7 +190,10 @@ def en_section():
         out.append(f"  正在处理 {cur_stock}（本段计划 pending={cur_pend}，本段已发请求约 {j_cur} 条）")
     else:
         out.append(f"  正在处理：{'已结束' if en_done else '无（在段间或尚未开始下一段）'}")
-    out.append(f"  jsonl 本轮增量 {j_total} 条（{', '.join(f'{k} {v}' for k, v in j_res.most_common()) or '无'}）")
+    if not en_start:
+        out.append("  enrich 尚未开始")
+    elif baseline is not None:
+        out.append(f"  jsonl 本轮增量 {j_total} 条（{', '.join(f'{k} {v}' for k, v in j_res.most_common()) or '无'}）")
     en_halts = [l for l in en_body if l.startswith("HALT_ON_")]
     for h in en_halts:
         out.append(f"  中止 {h.strip()[:120]}")
