@@ -413,6 +413,16 @@ python3 apps/http_backfill/training_import.py \
 也不创建训练库备份。输入中未能导出的帖子会显示 `unexported_source_posts`，
 不能把证据包所含记录数当成原采集库的全部帖子数。
 
+正式导入（非 dry-run、默认目标库）成功后，脚本会检查本次导入涉及的股票是否已有
+dashboard 行情（三份 `daily-bars-qfq.csv`）：缺的会调用 dashboard worktree 的
+`fetch_extra_bars.py` 补进 `pipeline-runs/market-data-v0-extra-20261102/daily-bars-qfq.csv`
+（只补缺口、与主行情做基准校验），结果写在输出 JSON 的 `dashboard_bars` 字段；
+这样下一次 `gen_per_stock_panel.py` 重算就会纳入新个股，不会再因 `MISSING_BARS`
+被静默跳过。补行情失败不会回滚导入，只用 `dashboard_bars.status` 报出
+（`already_present` / `ok` / `partial` / `script_missing` / `fetch_failed`）；
+`--skip-dashboard-bars` 可关闭这一步。采集名单（backfill/enrich）本来就由
+`stock_roster.py` 从 `posts` 派生，导入后自动包含，无需额外步骤。
+
 ### 远端节点导出 ZIP，再传回本地导入
 
 推荐 ZIP 证据包，包内保留帖子版本、相关 raw 响应和哈希清单。先在**远端节点

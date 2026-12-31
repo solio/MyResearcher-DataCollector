@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import closing, contextmanager
+import csv
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -12,6 +13,7 @@ from pathlib import Path
 import re
 import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import uuid
@@ -43,6 +45,82 @@ IMPORT_SCHEMA = (
         blocks_update INTEGER NOT NULL,
         PRIMARY KEY(import_id,source,source_item_id,field))""",
 )
+
+# The dashboard panel (worktrees/dashboard-k3-experiments/gen_per_stock_panel.py)
+# builds its stock universe from these three daily-bars CSVs and silently drops
+# any stock that has posts but no bars (MISSING_BARS).  Importing posts for a new
+# stock therefore has to add its bars through the existing fetch_extra_bars.py,
+# or the stock never reaches the dashboard.
+BARS_CSV_SOURCES = (
+    "pipeline-runs/market-data-v0-training-db-20261002/daily-bars-qfq.csv",
+    "pipeline-runs/market-data-v0-20260916/daily-bars-qfq.csv",
+    "pipeline-runs/market-data-v0-extra-20261102/daily-bars-qfq.csv",
+)
+EXTRA_BARS_CSV = "pipeline-runs/market-data-v0-extra-20261102/daily-bars-qfq.csv"
+FETCH_EXTRA_BARS = "worktrees/dashboard-k3-experiments/fetch_extra_bars.py"
+
+
+def _workspace_root() -> Path:
+    override = os.environ.get("MYRESEARCHER_WORKSPACE")
+    if override:
+        return Path(override).expanduser().resolve()
+    # HERE = <workspace>/MyResearcher-DataCollector/apps/http_backfill
+    return HERE.parents[2]
+
+
+def _csv_codes(path: Path) -> set[str]:
+    if not path.is_file():
+        return set()
+    with path.open(newline="", encoding="utf-8") as handle:
+        return {row["instrument_code"] for row in csv.DictReader(handle) if row.get("instrument_code")}
+
+
+def _bars_codes(root: Path) -> set[str]:
+    codes: set[str] = set()
+    for rel in BARS_CSV_SOURCES:
+        codes |= _csv_codes(root / rel)
+    return codes
+
+
+def ensure_dashboard_bars(codes, *, workspace=None, runner=None, timeout=600) -> dict:
+    """Give imported stocks daily bars so the dashboard rebuild includes them.
+
+    Codes already present in any of the three bars CSVs are left alone.  Missing
+    ones are fetched through ``fetch_extra_bars.py`` (same Eastmoney provider,
+    gap-only, refuses a basis mismatch).  That script rewrites the extra CSV with
+    exactly the codes it was called for, so the call passes the union of the
+    codes already in the extra CSV plus the missing ones -- otherwise previously
+    added stocks would be wiped out.
+    """
+    root = Path(workspace).resolve() if workspace else _workspace_root()
+    wanted = sorted({str(code) for code in codes if code})
+    if not wanted:
+        return {"status": "nothing_to_do", "needed": [], "fetched": []}
+    present = _bars_codes(root)
+    missing = [code for code in wanted if code not in present]
+    if not missing:
+        return {"status": "already_present", "needed": [], "fetched": []}
+    script = root / FETCH_EXTRA_BARS
+    if not script.is_file():
+        return {"status": "script_missing", "needed": missing, "fetched": [], "script": str(script)}
+    existing_extra = _csv_codes(root / EXTRA_BARS_CSV)
+    call_codes = sorted(existing_extra | set(missing))
+    run = runner or subprocess.run
+    try:
+        done = run([sys.executable, str(script), *call_codes],
+                   capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"status": "fetch_failed", "needed": missing, "fetched": [], "error": str(exc)}
+    after = _bars_codes(root)
+    fetched = [code for code in missing if code in after]
+    return {
+        "status": "ok" if len(fetched) == len(missing) else "partial",
+        "needed": missing,
+        "fetched": fetched,
+        "exit_code": done.returncode,
+        "output": (done.stdout or "")[-1500:],
+        "error": (done.stderr or "")[-500:] if done.returncode else "",
+    }
 
 
 def _json(value):
@@ -270,6 +348,7 @@ def import_file(path, target, *, kind="bundle", dry_run=False, source_dir=None, 
             try:
                 tables = _schema(db)
                 summary = _plan(db, staged, tables)
+                summary["stock_codes"] = sorted({p["stock_code"] for p in staged.posts() if p.get("stock_code")})
                 summary.update(target_db=str(target), input_path=str(original), input_kind=kind,
                                input_sha256=staged.digest, instance_id=staged.identity, dry_run=dry_run,
                                coverage_modified=False, linked_raw_supplied=kind == "bundle")
@@ -345,6 +424,8 @@ def main(argv=None):
     parser.add_argument("--target-db", type=Path, default=DEFAULT_TARGET, help="默认仓库根目录 data/collector.db")
     parser.add_argument("--dry-run", action="store_true", help="只预览，不写目标库")
     parser.add_argument("--backup", action="store_true", help="写入前额外复制一份完整数据库（默认关闭，文件可能很大）")
+    parser.add_argument("--skip-dashboard-bars", action="store_true",
+                        help="导入后不自动给新个股补 dashboard 行情（默认自动补进 extra CSV，使重算面板纳入该股）")
     args = parser.parse_args(argv)
     try:
         if args.source_dir:
@@ -360,6 +441,13 @@ def main(argv=None):
     except (ValueError, TypeError, KeyError, OSError, sqlite3.Error, zipfile.BadZipFile, FederationError, TransferError) as exc:
         print(_json({"ok": False, "error": str(exc)}), file=sys.stderr)
         return 1
+    # 新个股导入后，补上 dashboard 面板重算所需的行情（只对真正的训练库、非 dry-run 做）。
+    if (result.get("applied") and not args.dry_run and not args.skip_dashboard_bars
+            and Path(args.target_db).resolve() == DEFAULT_TARGET.resolve()):
+        try:
+            result["dashboard_bars"] = ensure_dashboard_bars(result.get("stock_codes", []))
+        except Exception as exc:  # noqa: BLE001 - 导入已提交，补行情失败只记录
+            result["dashboard_bars"] = {"status": "error", "error": str(exc)}
     print(json.dumps({"ok": True, **result}, ensure_ascii=False, indent=2))
     return 0
 
