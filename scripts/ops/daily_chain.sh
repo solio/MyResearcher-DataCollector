@@ -9,8 +9,10 @@
 #
 # 报告输出（2026-12-24 改）：
 #   - backfill 一结束：立刻写 daily-YYYYMMDD.backfill.report.txt 并输出到原终端；
-#   - enrich 进行中：每个新完成段/定期刷新 daily-YYYYMMDD.enrich.progress.txt 和 .report.txt（原子覆盖写），
-#     终端打一行简短进度；
+#   - enrich 进行中：每个新完成段/定期刷新 daily-YYYYMMDD.enrich.progress.txt 和 .report.txt（原子覆盖写）；
+#   - 终端（TTY）每次轮询原地刷新同一行（\r 回车 + 清行，不换行）：backfill 阶段显示
+#     `backfill 已完成/队列 · 当前股票 · pages · 新增帖子 +N`，enrich 阶段显示
+#     `enrich 段数 · 请求/成功/失败 · 补正文 · 当前`；报告输出前清掉该行。非 TTY 不输出。
 #   - 被信号中断（TERM/INT/HUP）或异常退出：trap 兜底输出“中断前”的部分报告到 .report.txt；
 #   - SIGKILL 等 trap 跑不到的情况：磁盘上已有最近一次快照；手动 `daily_chain.sh --report` 可随时重算当前情况。
 #
@@ -77,6 +79,19 @@ en_exit_idx = next((i for i, l in enumerate(en_body) if l.startswith("[daily]") 
 
 bf = [l for l in bf_body if l.startswith("STAT status=")]
 en = [l for l in en_body if re.match(r"^STAT requested=\d+", l)]
+bf_total = None
+for l in bf_body:
+    m = re.match(r"^QUEUE (\d+)", l)
+    if m:
+        bf_total = int(m.group(1))
+        break
+bf_cur = None
+for l in bf_body:
+    m = re.match(r"^===== stock=(\S+) ", l)
+    if m:
+        bf_cur = m.group(1)
+    elif l.startswith("STAT status="):
+        bf_cur = None
 bf_done = bf_exit_idx is not None
 en_start = bool(en_body) or (bf_exit_idx is not None)
 en_done = en_exit_idx is not None
@@ -164,12 +179,17 @@ except Exception as exc:
 # ---- state（给监控进程用） ----
 if scope == "state":
     print(f"bf_exit={1 if bf_done else 0}")
+    print(f"bf_done={len(bf)}")
+    print(f"bf_total={bf_total if bf_total is not None else 0}")
+    print(f"bf_cur={bf_cur or ''}")
+    print(f"bf_pages={pages}")
+    print(f"posts_total={total if isinstance(total, int) else ''}")
     print(f"en_start={1 if en_start else 0}")
     print(f"en_done={1 if en_done else 0}")
     print(f"en_cnt={len(en)}")
-    ps = f"{plan_stocks}只" if plan_stocks is not None else "?"
+    ps = f"{plan_stocks}" if plan_stocks is not None else "?"
     pl = f"{plan_pending}" if plan_pending is not None else "?"
-    print(f"line=enrich {len(en)}/{ps}段 · 请求 {req}/{pl} · 成功 {succ} 失败 {fail} · 当前 {cur_stock or '无'}")
+    print(f"line=enrich {len(en)}/{ps}段 · 请求 {req}/{pl} · 成功 {succ} 失败 {fail} · 补正文 {filled} · 当前 {cur_stock or '无'}")
     raise SystemExit(0)
 
 def bf_section():
@@ -251,6 +271,7 @@ write_report() {
   report "$LOG" "$scope" "$rstatus" > "$tmp" 2>&1 || true
   mv -f "$tmp" "$target" 2>/dev/null || true
   if [ "$to_tty" = "1" ]; then
+    status_clear
     cat "$target" >&3 2>/dev/null || cat "$target"
   fi
 }
@@ -286,6 +307,20 @@ exec 3>&1
 exec >> "$LOG" 2>&1
 echo "[daily] $(date '+%F %T') 开始（DAYS=${DAYS:-2}，超时 ${MAX_MINUTES} 分钟，SLEEP_AFTER=${SLEEP_AFTER}）"
 
+# 终端进度行：原地刷新同一行（\r 回行首 + \033[K 清到行尾）。非 TTY 不输出。
+# DAILY_TTY_PROGRESS=1 用于测试/强制。
+TTY_STATUS=0
+[ -t 3 ] && TTY_STATUS=1
+[ "${DAILY_TTY_PROGRESS:-0}" = "1" ] && TTY_STATUS=1
+status_line() {
+  [ "$TTY_STATUS" = "1" ] || return 0
+  printf '\r\033[K%s' "$1" >&3 2>/dev/null || true
+}
+status_clear() {
+  [ "$TTY_STATUS" = "1" ] || return 0
+  printf '\r\033[K' >&3 2>/dev/null || true
+}
+
 # 列出某进程的整个子孙树（含 python 采集进程，不只 .sh）
 descendants() {
   "$PY" - "$1" <<'PY'
@@ -310,6 +345,7 @@ PY
 
 PY=${PY:-/opt/homebrew/anaconda3/bin/python3}
 export PY
+BASE_POSTS=$("$PY" -c 'import sqlite3,sys; print(sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True).execute("select count(*) from posts").fetchone()[0])' "$REPO/data/collector.db" 2>/dev/null || true)
 
 sleep_again() {
   if [ "$SLEEP_AFTER" = "1" ]; then
@@ -392,12 +428,17 @@ monitor_loop() {
     kill -0 "$MAIN_PID" 2>/dev/null || break
     local st
     st=$(report "$LOG" state "" 2>/dev/null)
-    local bf_exit en_start en_done en_cnt oneline
+    local bf_exit en_start en_done en_cnt oneline bf_done bf_total bf_cur bf_pages posts_total
     bf_exit=$(print -r -- "$st" | grep '^bf_exit=' | cut -d= -f2)
     en_start=$(print -r -- "$st" | grep '^en_start=' | cut -d= -f2)
     en_done=$(print -r -- "$st" | grep '^en_done=' | cut -d= -f2)
     en_cnt=$(print -r -- "$st" | grep '^en_cnt=' | cut -d= -f2)
     oneline=$(print -r -- "$st" | grep '^line=' | cut -d= -f2-)
+    bf_done=$(print -r -- "$st" | grep '^bf_done=' | cut -d= -f2)
+    bf_total=$(print -r -- "$st" | grep '^bf_total=' | cut -d= -f2)
+    bf_cur=$(print -r -- "$st" | grep '^bf_cur=' | cut -d= -f2)
+    bf_pages=$(print -r -- "$st" | grep '^bf_pages=' | cut -d= -f2)
+    posts_total=$(print -r -- "$st" | grep '^posts_total=' | cut -d= -f2)
     if [ "$bf_exit" = "1" ] && [ "$bf_reported" = "0" ]; then
       echo "[daily] $(date '+%F %T') backfill 结束，先输出 backfill 报告"
       write_report backfill "backfill 完成报告" "$BACKFILL_REPORT" 1
@@ -410,9 +451,23 @@ monitor_loop() {
       [ -n "$en_cnt" ] && [ "$en_cnt" != "$last_en_cnt" ] && [ "$en_cnt" != "0" ] && new_seg=1
       if [ $((now - last_emit)) -ge "$ENRICH_SNAP_SEC" ] || { [ "$new_seg" = "1" ] && [ $((now - last_emit)) -ge 15 ]; }; then
         write_report enrich "enrich 阶段性快照" "$ENRICH_PROGRESS" 0
-        print -r -- "[daily] $(date '+%T') $oneline" >&3 2>/dev/null || true
+        if [ "$TTY_STATUS" != "1" ]; then
+          print -r -- "[daily] $(date '+%T') $oneline" >&3 2>/dev/null || true
+        fi
         last_en_cnt=$en_cnt
         last_emit=$now
+      fi
+    fi
+    # TTY：每轮原地刷新同一行（backfill 阶段 / enrich 阶段）
+    if [ "$TTY_STATUS" = "1" ]; then
+      if [ "$bf_exit" = "0" ]; then
+        local new_txt="?"
+        if [ -n "$BASE_POSTS" ] && [ -n "$posts_total" ]; then
+          new_txt=$(printf '%+d' $((posts_total - BASE_POSTS)))
+        fi
+        status_line "[$(date '+%T')] backfill ${bf_done:-0}/${bf_total:-?} ${bf_cur:--} · pages ${bf_pages:-0} · 新增帖子 ${new_txt}"
+      elif [ "$en_done" = "0" ]; then
+        status_line "[$(date '+%T')] $oneline"
       fi
     fi
   done
