@@ -88,9 +88,12 @@ def ensure_dashboard_bars(codes, *, workspace=None, runner=None, timeout=600) ->
     Codes already present in any of the three bars CSVs are left alone.  Missing
     ones are fetched through ``fetch_extra_bars.py`` (same Eastmoney provider,
     gap-only, refuses a basis mismatch).  That script rewrites the extra CSV with
-    exactly the codes it was called for, so the call passes the union of the
-    codes already in the extra CSV plus the missing ones -- otherwise previously
-    added stocks would be wiped out.
+    exactly the codes it was called for, so the call passes the extra codes that
+    are not covered by the main/patch CSVs plus the missing ones -- otherwise
+    previously added stocks would be wiped out.  Extra codes already covered by
+    the main CSV are dropped from the call: they are redundant (the panel ignores
+    extra rows for days in main), and re-fetching them only risks the provider
+    basis gate refusing the whole write.
     """
     root = Path(workspace).resolve() if workspace else _workspace_root()
     wanted = sorted({str(code) for code in codes if code})
@@ -103,8 +106,10 @@ def ensure_dashboard_bars(codes, *, workspace=None, runner=None, timeout=600) ->
     script = root / FETCH_EXTRA_BARS
     if not script.is_file():
         return {"status": "script_missing", "needed": missing, "fetched": [], "script": str(script)}
-    existing_extra = _csv_codes(root / EXTRA_BARS_CSV)
-    call_codes = sorted(existing_extra | set(missing))
+    extra_codes = _csv_codes(root / EXTRA_BARS_CSV)
+    main_patch = _csv_codes(root / BARS_CSV_SOURCES[0]) | _csv_codes(root / BARS_CSV_SOURCES[1])
+    keep_extra = extra_codes - main_patch
+    call_codes = sorted(keep_extra | set(missing))
     run = runner or subprocess.run
     try:
         done = run([sys.executable, str(script), *call_codes],

@@ -58,6 +58,23 @@ def test_new_stock_fetch_keeps_existing_extra_codes(tmp_path):
     assert "688999" in training_import._csv_codes(ws / training_import.EXTRA_BARS_CSV)
 
 
+def test_extra_code_already_in_main_is_not_refetched(tmp_path):
+    ws = _workspace(tmp_path)
+    # main CSV has since been extended to include 002415; its extra rows are redundant
+    _write_bars(ws / "pipeline-runs/market-data-v0-training-db-20261002/daily-bars-qfq.csv",
+                ["600000", "002415"])
+    calls = []
+
+    def runner(argv, **kwargs):
+        calls.append(argv)
+        _write_bars(ws / training_import.EXTRA_BARS_CSV, argv[2:])
+        return Result()
+
+    out = training_import.ensure_dashboard_bars(["688999"], workspace=ws, runner=runner)
+    assert out["status"] == "ok"
+    assert calls[0][2:] == ["688999"]  # 002415 not re-fetched: it is in main now
+
+
 def test_missing_fetcher_script_is_reported_not_raised(tmp_path):
     ws = _workspace(tmp_path)
     (ws / training_import.FETCH_EXTRA_BARS).unlink()
